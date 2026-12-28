@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 
-from ...core.alsa_mixer import get_fader_gain
+from ...core.alsa_mixer import get_fader_gain, linear_to_log_slider, _OUTPUT_FADER_DB_RANGE
 
 
 class FaderStripPanel(QGroupBox):
@@ -157,7 +157,7 @@ class FaderStripPanel(QGroupBox):
             if card_idx is not None and keys:
                 hw_val = get_fader_gain(card_idx, keys[0])
                 if hw_val is not None:
-                    init_val = hw_val
+                    init_val = linear_to_log_slider(hw_val) if self._use_log_taper(key) else hw_val
 
             # Label
             lbl = QLabel(label_text)
@@ -180,13 +180,12 @@ class FaderStripPanel(QGroupBox):
             self.sliders[key] = slider
             col_layout.addWidget(slider, alignment=Qt.AlignCenter)
 
-            # Pct Label
-            pct = int(round((init_val / 65536.0) * 100))
-            pct_lbl = QLabel(f"{pct}%")
-            pct_lbl.setAlignment(Qt.AlignCenter)
-            pct_lbl.setStyleSheet("font-size: 10px;")
-            self.pct_labels[key] = pct_lbl
-            col_layout.addWidget(pct_lbl)
+            # Level label (dB for outputs, % for inputs)
+            level_lbl = QLabel(self._format_level(key, init_val))
+            level_lbl.setAlignment(Qt.AlignCenter)
+            level_lbl.setStyleSheet("font-size: 10px;")
+            self.pct_labels[key] = level_lbl
+            col_layout.addWidget(level_lbl)
 
             # Button row (Mute + Solo)
             btn_layout = QHBoxLayout()
@@ -217,10 +216,28 @@ class FaderStripPanel(QGroupBox):
 
         self.faders_layout.addStretch()
 
-    def _on_fader_changed(self, key: str, value: int):
+    def _is_routing_send(self, key: str) -> bool:
+        """True for routing matrix sends (no spaces in key), False for preamp/param controls."""
+        return ' ' not in key
+
+    def _use_log_taper(self, key: str) -> bool:
+        """Log taper applies to output faders and input routing sends, not preamp gain controls."""
+        return self.is_output or self._is_routing_send(key)
+
+    def _format_level(self, key: str, value: int) -> str:
+        """Format fader value as dB (output/routing-send faders) or percentage (gain controls)."""
+        if self._use_log_taper(key):
+            if value <= 0:
+                return "-∞ dB"
+            normalized = value / 65536.0
+            db = (normalized - 1.0) * _OUTPUT_FADER_DB_RANGE
+            return f"{db:.1f} dB"
         pct = int(round((value / 65536.0) * 100))
+        return f"{pct}%"
+
+    def _on_fader_changed(self, key: str, value: int):
         if key in self.pct_labels:
-            self.pct_labels[key].setText(f"{pct}%")
+            self.pct_labels[key].setText(self._format_level(key, value))
 
         if value > 0 and key in self.mute_buttons and self.mute_buttons[key].isChecked():
             self.mute_buttons[key].blockSignals(True)
@@ -252,15 +269,14 @@ class FaderStripPanel(QGroupBox):
             slider.setValue(0)
             slider.blockSignals(False)
             if key in self.pct_labels:
-                self.pct_labels[key].setText("0%")
+                self.pct_labels[key].setText(self._format_level(key, 0))
         else:
             stored_val = self.fader_mutes.get(key, 65536)
             slider.blockSignals(True)
             slider.setValue(stored_val)
             slider.blockSignals(False)
-            pct = int(round((stored_val / 65536.0) * 100))
             if key in self.pct_labels:
-                self.pct_labels[key].setText(f"{pct}%")
+                self.pct_labels[key].setText(self._format_level(key, stored_val))
 
         self._sync_all_faders_hardware()
 
@@ -312,21 +328,22 @@ class FaderStripPanel(QGroupBox):
             return
         for fader_id, slider in self.sliders.items():
             if slider.isSliderDown():
-                continue  # User is currently dragging this slider in the UI
+                continue
             keys = self.fader_control_keys.get(fader_id, [fader_id])
             if not keys:
                 continue
-            # Only poll master/encoder controls (such as Main-Out AN1/AN2)
             if len(keys) <= 1 and 'AN1' not in fader_id and 'AN2' not in fader_id:
                 continue
             hw_val = get_fader_gain(card_idx, keys[0])
-            if hw_val is not None and abs(hw_val - slider.value()) >= 100:
+            if hw_val is None:
+                continue
+            slider_val = linear_to_log_slider(hw_val) if self._use_log_taper(fader_id) else hw_val
+            if abs(slider_val - slider.value()) >= 100:
                 slider.blockSignals(True)
-                slider.setValue(hw_val)
+                slider.setValue(slider_val)
                 slider.blockSignals(False)
-                pct = int(round((hw_val / 65536.0) * 100))
                 if fader_id in self.pct_labels:
-                    self.pct_labels[fader_id].setText(f"{pct}%")
+                    self.pct_labels[fader_id].setText(self._format_level(fader_id, slider_val))
                 if hw_val > 0 and fader_id in self.mute_buttons and self.mute_buttons[fader_id].isChecked():
                     mute_btn = self.mute_buttons[fader_id]
                     mute_btn.blockSignals(True)

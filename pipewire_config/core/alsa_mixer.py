@@ -1,9 +1,43 @@
 """ALSA mixer and wpctl runtime controller."""
 
+import math
 import os
 import re
 import subprocess
 from typing import Dict, Optional, Any, List
+
+_OUTPUT_FADER_DB_RANGE = 60  # dB range covered by output faders (0 dB at top, −60 dB at bottom)
+
+
+def linear_to_log_slider(linear_val: int) -> int:
+    """Convert a raw ALSA value (0–65536) to a log-taper slider position (0–65536).
+
+    Inverse of the forward curve used in apply_output_gain.
+    Example: hardware at 1 % (raw 655) → slider at ~33 %
+    """
+    if linear_val <= 0:
+        return 0
+    frac = max(1e-9, linear_val / 65536.0)
+    db = 20.0 * math.log10(frac)
+    db = max(-_OUTPUT_FADER_DB_RANGE, min(0.0, db))
+    # Inverse of  db = (normalized - 1) * range  →  normalized = db/range + 1
+    normalized = db / _OUTPUT_FADER_DB_RANGE + 1.0
+    return max(0, min(65536, int(round(normalized * 65536))))
+
+
+def log_slider_to_amixer_pct(slider_val: int) -> int:
+    """Convert a log-taper slider position (0–65536) to an amixer percentage (0–100).
+
+    Note: at low slider positions this rounds to 0 % due to integer resolution.
+    Prefer apply_output_gain which uses raw ALSA values to avoid this.
+    """
+    if slider_val <= 0:
+        return 0
+    normalized = slider_val / 65536.0
+    db = (normalized - 1.0) * _OUTPUT_FADER_DB_RANGE
+    linear = 10.0 ** (db / 20.0)
+    return max(0, min(100, int(round(linear * 100))))
+
 
 
 def get_alsa_card_index(device: Dict[str, Any]) -> int:
@@ -104,7 +138,32 @@ def apply_input_gain(card: int, control_name: str, value: int) -> bool:
         return False
 
 
-# Aliases for generic mixer gain handling (both inputs and outputs)
+def apply_output_gain(card: int, control_name: str, value: int) -> bool:
+    """Set ALSA output level using a 60 dB logarithmic (audio-taper) fader curve.
+
+    Uses raw ALSA values (0–65536) rather than percentages so that the full
+    dynamic range is available without integer-rounding losses at low levels.
+    Example: slider at  2 % → raw     75 (−58.8 dB) — near-silent
+             slider at 50 % → raw   2072 (−30.0 dB) — moderate monitor level
+             slider at 75 % → raw  11672 (−15.0 dB) — loud
+             slider at 100% → raw  65536 (  0.0 dB) — full scale
+    """
+    if value <= 0:
+        raw = 0
+    else:
+        normalized = value / 65536.0
+        db = (normalized - 1.0) * _OUTPUT_FADER_DB_RANGE
+        linear = 10.0 ** (db / 20.0)
+        raw = max(0, min(65536, int(round(linear * 65536))))
+    try:
+        cmd = ['amixer', '-c', str(card), 'sset', control_name, str(raw)]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+        return result.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
+        return False
+
+
+# Alias kept for input faders (linear scaling)
 get_fader_gain = get_input_gain
 apply_fader_gain = apply_input_gain
 

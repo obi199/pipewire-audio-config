@@ -23,6 +23,7 @@ from ..core.config_builder import (
 from ..core.alsa_mixer import (
     get_alsa_card_index,
     apply_fader_gain,
+    apply_output_gain,
     apply_startup_control_map,
     apply_input_gain,
     get_wpctl_device_id,
@@ -224,8 +225,19 @@ class MainWindow(QMainWindow):
         if not self.current_device or not self._pending_gains:
             return
         card_idx = get_alsa_card_index(self.current_device)
+        # Collect ALSA keys that need log-taper scaling:
+        # all output fader keys, plus input routing-send keys (no spaces → not preamp gains).
+        log_taper_keys: set = set()
+        for keys in self.output_mixer_panel.fader_control_keys.values():
+            log_taper_keys.update(keys)
+        for fader_key, keys in self.input_mixer_panel.fader_control_keys.items():
+            if ' ' not in fader_key:  # routing send, not a gain/param control
+                log_taper_keys.update(keys)
         for ctrl_key, val in list(self._pending_gains.items()):
-            apply_fader_gain(card_idx, ctrl_key, val)
+            if ctrl_key in log_taper_keys:
+                apply_output_gain(card_idx, ctrl_key, val)
+            else:
+                apply_fader_gain(card_idx, ctrl_key, val)
         self._pending_gains.clear()
 
     _flush_input_gains = _flush_fader_gains
